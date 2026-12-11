@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import sharp from 'sharp';
+import ZXing from '@zxing/library';
+import { launch, monitor } from '../../../../tests/Support/browser.mjs';
+import { workspace } from '../Support/workspace.mjs';
+import { accessPoint, scannerPath } from '../Support/condo.mjs';
+import { controller } from '../Support/controller.mjs';
+
+test('non-admin staff issue a real QR and scan it at two access points in Chromium', async t => {
+  const device = await controller(t);
+  const fixture = await workspace(t, { clock: () => Date.UTC(2030, 0, 1), gateTurnstile: device.config });
+  const { base, member } = fixture;
+  const entrance = await accessPoint(fixture, 'North entrance', 'lobby-in');
+  const gym = await accessPoint(fixture, 'Gym access', 'gym-door');
+  const chrome = await launch();
+  t.after(() => chrome.close());
+  const browser = await chrome.newContext({ viewport: { width: 360, height: 844 }, colorScheme: 'dark' });
+  await browser.addCookies([{ name: 'wire_auth', value: member.token, url: base }]);
+  const page = await browser.newPage();
+  const errors = monitor(page);
+  page.setDefaultTimeout(10_000);
+  await page.goto(base + '/dashboard');
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Gate Turnstile' }).click();
+  await page.getByLabel('Pass holder name').fill('Visitor fixture');
+  await page.getByLabel('Expires (UTC)').fill('2030-01-02T12:00');
+  await page.getByRole('checkbox', { name: /North entrance/ }).check();
+  await page.getByRole('checkbox', { name: /Gym access/ }).check();
+  await page.getByRole('button', { name: 'Issue QR pass' }).click();
+  const qr = page.getByRole('img', { name: 'Pass QR code' }).locator('svg');
+  const { data, info } = await sharp(await qr.screenshot()).greyscale().raw().toBuffer({ resolveWithObject: true });
+  const source = new ZXing.RGBLuminanceSource(new Uint8ClampedArray(data), info.width, info.height);
+  const code = new ZXing.QRCodeReader().decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source))).getText();
+  assert.ok(code === await page.locator('[data-pass-code]').textContent(), 'the rendered symbol decodes to the issued credential');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+
+  await page.getByRole('link', { name: 'Open scanner for North entrance' }).click();
+  await page.waitForURL(base + scannerPath(entrance));
+  const field = page.getByLabel('Pass code');
+  await page.waitForFunction(() => document.activeElement?.hasAttribute('autofocus'));
+  const scan = async outcome => {
+    await field.fill(code);
+    await field.press('Enter');
+    await page.locator(`[data-turnstile-result="${outcome}"]`).waitFor();
+    assert.equal(await field.inputValue(), '');
+  };
+  await scan('accepted');
+  await scan('already-used');
+  await page.getByRole('link', { name: 'Back to access points' }).click();
+  await page.getByRole('link', { name: 'Open scanner for Gym access' }).click();
+  await page.waitForURL(base + scannerPath(gym));
+  await scan('accepted');
+  assert.deepEqual(device.control.requests.map(row => row.body.deviceId), ['lobby-in', 'gym-door']);
+  assert.equal(await page.locator('[data-turnstile-outcome="accepted"]').count(), 1);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  assert.deepEqual(errors, []);
+});
